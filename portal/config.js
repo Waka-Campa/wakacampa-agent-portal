@@ -1,10 +1,12 @@
 /*
  * Portal configuration.
- * apiUrl: the production webhook URL of the "dev_Agent API" n8n workflow (staging)
- *         or "Agent API" (live). Leave empty to run in demo mode with sample data.
+ * apiUrl: the webhook URL of the n8n workflow this copy talks to. "Agent API" (live,
+ *         /webhook/agent-api) writes to the production sub-account. "dev_Agent API"
+ *         (staging, /webhook/dev-agent-api) writes to staging and refuses any hirer
+ *         email that does not end @wakacampa.com. Leave empty for demo mode.
  */
 window.PORTAL_CONFIG = {
-  apiUrl: 'https://n8n.wakacampa.com/webhook/dev-agent-api',
+  apiUrl: 'https://n8n.wakacampa.com/webhook/agent-api',
   brand: 'Waka Campa',
   logoUrl: 'https://storage.googleapis.com/msgsndr/wMnxsKTekNKeaukJxYh8/media/17385b50-5c58-4caf-8349-97b9179032b2.jpg',
   supportEmail: 'support@wakacampa.com',
