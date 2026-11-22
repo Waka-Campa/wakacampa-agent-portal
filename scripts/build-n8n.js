@@ -17,9 +17,15 @@ const arg = (name, dflt) => { const i = process.argv.indexOf('--' + name); retur
 const env = arg('env', 'staging');
 const out = arg('out', path.join(root, 'n8n', `agent-api.${env}.workflow.js`));
 
+/*
+ * ghlCredential must be the EXACT name of the credential as it exists in n8n. The build
+ * previously derived it as "GHL Private Integration (<env>)", which matches nothing in the
+ * instance, so a built workflow came up with an unattached credential and every GoHighLevel
+ * call failed on first run. These two are the real names, checked against the live workflows.
+ */
 const ENVS = {
-  staging: { name: 'dev_Agent API', path: 'dev-agent-api', locationId: 'va82O7V3l50t4My9T2zQ', errorWorkflow: 'iao5ljUYqyzTAEBQ' },
-  live: { name: 'Agent API', path: 'agent-api', locationId: 'wMnxsKTekNKeaukJxYh8', errorWorkflow: 'OWzMdf1UhqdBhTzi' }
+  staging: { name: 'dev_Agent API', path: 'dev-agent-api', locationId: 'va82O7V3l50t4My9T2zQ', errorWorkflow: 'iao5ljUYqyzTAEBQ', ghlCredential: 'GHL Staging Header Auth' },
+  live: { name: 'Agent API', path: 'agent-api', locationId: 'wMnxsKTekNKeaukJxYh8', errorWorkflow: 'OWzMdf1UhqdBhTzi', ghlCredential: 'GHL PIT (Authorization header)' }
 };
 const E = ENVS[env];
 if (!E) throw new Error('unknown env ' + env);
@@ -74,7 +80,7 @@ const GHL = 'https://services.leadconnectorhq.com';
 
 const sdk = `import { workflow, node, trigger, sticky, newCredential, ifElse, switchCase, expr } from '@n8n/workflow-sdk';
 
-const ghlCred = { httpHeaderAuth: newCredential('GHL Private Integration (${env})') };
+const ghlCred = { httpHeaderAuth: newCredential(${J(E.ghlCredential)}) };
 
 const agentApiRequest = trigger({
   type: 'n8n-nodes-base.webhook', version: 2.1,
