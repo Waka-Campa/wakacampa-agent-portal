@@ -72,8 +72,10 @@ const header = read('n8n/src/header.js')
 /* Only the nodes that sign or verify need the auth helpers; comments are stripped to keep nodes small. */
 const strip = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/\n\s*\n+/g, '\n');
 const liteHeader = header.replace(/const AUTH = \(function[\s\S]*?return module\.exports; \}\)\(\);\n/, '');
-const NEEDS_AUTH = ['route-request.js', 'issue-login-code.js', 'prepare-rcm-call.js', 'prepare-collected-payment.js'];
-const code = (file) => strip((NEEDS_AUTH.includes(file) ? header : liteHeader) + '\n' + read('n8n/src/' + file));
+const NEEDS_AUTH = ['route-request.js', 'issue-login-code.js', 'prepare-rcm-call.js', 'prepare-collected-payment.js', 'authorize-api-request.js'];
+/* Both authenticated paths share one copy of the agent routing so they cannot drift apart. */
+const NEEDS_AGENT_ROUTER = ['route-request.js', 'authorize-api-request.js'];
+const code = (file) => strip((NEEDS_AUTH.includes(file) ? header : liteHeader) + '\n' + (NEEDS_AGENT_ROUTER.includes(file) ? read('n8n/src/route-agent-method.js') + '\n' : '') + read('n8n/src/' + file));
 
 const J = (v) => JSON.stringify(v);
 const GHL = 'https://services.leadconnectorhq.com';
@@ -85,7 +87,7 @@ const ghlCred = { httpHeaderAuth: newCredential(${J(E.ghlCredential)}) };
 const agentApiRequest = trigger({
   type: 'n8n-nodes-base.webhook', version: 2.1,
   config: { name: 'Agent API Request', position: [0, 400],
-    parameters: { httpMethod: 'POST', path: ${J(E.path)}, responseMode: 'responseNode', options: { allowedOrigins: '*' } } },
+    parameters: { httpMethod: 'POST', path: ${J(E.path)}, responseMode: 'responseNode', options: { allowedOrigins: '*', rawBody: true } } },
   output: [{ headers: { authorization: 'Bearer x' }, body: { method: 'step1' } }]
 });
 
@@ -100,6 +102,35 @@ const whichPath = switchCase({
   config: { name: 'Which Path', position: [448, 400], parameters: { mode: 'rules', rules: { values: [
     { renameOutput: true, outputKey: 'respond', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'respond', operator: { type: 'string', operation: 'equals' } }] } },
     { renameOutput: true, outputKey: 'login', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'login_request', operator: { type: 'string', operation: 'equals' } }] } },
+    { renameOutput: true, outputKey: 'rcm', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'rcm', operator: { type: 'string', operation: 'equals' } }] } },
+    { renameOutput: true, outputKey: 'registry', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'registry', operator: { type: 'string', operation: 'equals' } }] } },
+    { renameOutput: true, outputKey: 'api', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'api_auth', operator: { type: 'string', operation: 'equals' } }] } }
+  ] }, options: {} } }
+});
+
+/* ---------- API key path (partner systems) ---------- */
+const getApiAgency = node({
+  type: 'n8n-nodes-base.httpRequest', version: 4.4,
+  config: { name: 'Get API Agency', position: [672, 880], alwaysOutputData: true, onError: 'continueRegularOutput', retryOnFail: true,
+    credentials: ghlCred,
+    parameters: { method: 'GET',
+      url: expr('${GHL}/objects/business/records/{{ $json.agencyId || "none" }}'),
+      authentication: 'genericCredentialType', genericAuthType: 'httpHeaderAuth',
+      sendHeaders: true, headerParameters: { parameters: [{ name: 'Version', value: '2021-07-28' }] },
+      options: { timeout: 20000 } } },
+  output: [{ record: { id: 'b1', properties: { name: 'Agency', agent_code: 'AG', api_enabled: 'true', api_key_version: 1 } } }]
+});
+
+const authorizeApiRequest = node({
+  type: 'n8n-nodes-base.code', version: 2,
+  config: { name: 'Authorize API Request', position: [896, 880], parameters: { mode: 'runOnceForAllItems', jsCode: ${J(code('authorize-api-request.js'))} } },
+  output: [{ route: 'rcm', api: 'web', post: 'plain', method: 'step1', rcmBody: { method: 'step1' }, agency: { id: 'a', name: 'Agency', agentCode: 'AG' }, user: { id: 'api:a', email: '', name: 'Agency (API)' } }]
+});
+
+const apiPath = switchCase({
+  version: 3.4,
+  config: { name: 'API Path', position: [1120, 880], parameters: { mode: 'rules', rules: { values: [
+    { renameOutput: true, outputKey: 'respond', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'respond', operator: { type: 'string', operation: 'equals' } }] } },
     { renameOutput: true, outputKey: 'rcm', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'rcm', operator: { type: 'string', operation: 'equals' } }] } },
     { renameOutput: true, outputKey: 'registry', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'registry', operator: { type: 'string', operation: 'equals' } }] } }
   ] }, options: {} } }
@@ -361,7 +392,11 @@ export default workflow(${J(E.name)}, ${J(E.name)})
       .onFalse(callRcmWeb.to(shapeRcmReply))))
     .onCase(3, loadAgentBookings.to(useRegistry.to(registryNeedsRcm
       .onTrue(prepareRcmCall)
-      .onFalse(sendResponse)))));
+      .onFalse(sendResponse))))
+    .onCase(4, getApiAgency.to(authorizeApiRequest.to(apiPath
+      .onCase(0, sendResponse)
+      .onCase(1, prepareRcmCall)
+      .onCase(2, loadAgentBookings)))));
 `;
 
 fs.mkdirSync(path.dirname(out), { recursive: true });
