@@ -1,5 +1,10 @@
 /* Use Registry: the agency's own bookings, from GHL Booking records written by this API. */
-const ctx = $('Route Request').first().json;
+/* The context comes from whichever node authenticated this call. A portal session is
+   routed by Route Request; a partner's signed request is routed by Authorize API Request,
+   and in that case Route Request only holds the unverified envelope. */
+let ctx = null;
+try { const a = $('Authorize API Request').first(); if (a && a.json && a.json.agency) ctx = a.json; } catch (e) { ctx = null; }
+if (!ctx) ctx = $('Route Request').first().json;
 const agency = ctx.agency;
 const params = ctx.params || {};
 
