@@ -16,8 +16,9 @@ const header = read('n8n/src/header.js').replace('__CONFIG__', JSON.stringify(co
 const AUTH = require('../../engine/auth');
 
 const staticData = {};
+const NEEDS_AGENT_ROUTER = ['route-request.js', 'authorize-api-request.js'];
 function run(file, input, nodes) {
-  const src = header + '\n' + read('n8n/src/' + file);
+  const src = header + '\n' + (NEEDS_AGENT_ROUTER.includes(file) ? read('n8n/src/route-agent-method.js') + '\n' : '') + read('n8n/src/' + file);
   const $input = { first: () => input[0], all: () => input };
   const $ = (name) => ({ first: () => (nodes[name] || [])[0], all: () => nodes[name] || [] });
   const fn = new Function('$input', '$', '$getWorkflowStaticData', 'console', src);
@@ -197,4 +198,181 @@ test('Prepare RCM Call signs the exact body for the Web API only', () => {
   assert.equal(web.signature, crypto.createHmac('sha256', 'rcm-secret').update(web.bodyString).digest('hex'));
   const post = run('prepare-rcm-call.js', [{ json: { api: 'post', rcmBody: { method: 'bookinginfo' } } }], {})[0].json;
   assert.equal(post.signature, '');
+});
+
+
+/* ===================== API key path (partner systems) =====================
+ * These cover the gap that made a correctly signed partner request answer
+ * "Please sign in again." for the whole of November: Route Request never
+ * dispatched key-authenticated calls, so Authorize API Request was unreachable.
+ */
+const API_AGENCY_ID = 'co_api_7';
+const API_KEY_VERSION = 3;
+const apiSecret = 'wcas_' + AUTH.hmacHex(SECRET, `agent-api-key:${API_AGENCY_ID}:${API_KEY_VERSION}`);
+const sign = (ts, raw) => AUTH.hmacHex(apiSecret, `${ts}.${raw}`);
+const nowTs = () => String(Math.floor(Date.now() / 1000));
+
+const apiAgencyRecord = (over) => ({ record: { id: API_AGENCY_ID, properties: Object.assign({
+  name: 'GoSee Travel', agent_code: 'GOSEE', commission_pct: 12,
+  can_cancel: 'true', api_enabled: 'true', api_key_version: API_KEY_VERSION, portal_enabled: 'true'
+}, over || {}) } });
+
+/* Route Request only identifies the call. It must read the raw bytes from BINARY data,
+   because with rawBody enabled this n8n puts them there and $json.body is already parsed. */
+function routeApi(bodyObj, headersOver) {
+  const raw = JSON.stringify(bodyObj);
+  const ts = nowTs();
+  const headers = Object.assign({
+    'x-api-key': 'wcak_' + API_AGENCY_ID, 'x-timestamp': ts, 'x-signature': sign(ts, raw)
+  }, headersOver || {});
+  const item = { json: { headers, body: bodyObj }, binary: { data: { data: Buffer.from(raw, 'utf8').toString('base64') } } };
+  return { out: run('route-request.js', [item], {}), raw, ts, headers };
+}
+
+const authorize = (ctx, record) => run('authorize-api-request.js', [{ json: record }], { 'Route Request': [{ json: ctx }] });
+
+test('API key: Route Request dispatches to the authorizer with the exact signed bytes', () => {
+  const { out, raw, ts } = routeApi({ method: 'me' });
+  assert.equal(out[0].json.route, 'api_auth', 'this is the dispatch that was missing');
+  assert.equal(out[0].json.agencyId, API_AGENCY_ID);
+  assert.equal(out[0].json.rawBody, raw, 'raw bytes, not a re-serialised body');
+  assert.equal(out[0].json.timestamp, ts);
+});
+
+test('API key: a correctly signed request is accepted', () => {
+  const { out } = routeApi({ method: 'me' });
+  const r = authorize(out[0].json, apiAgencyRecord());
+  assert.equal(r[0].json.response.status, 'OK');
+  assert.equal(r[0].json.response.results[0].agentcode, 'GOSEE');
+  assert.equal(r[0].json.response.results[0].keyversion, API_KEY_VERSION);
+});
+
+test('API key: a wrong signature is refused as AUTH and says nothing useful', () => {
+  const { out } = routeApi({ method: 'me' }, { 'x-signature': 'deadbeef'.repeat(8) });
+  const r = authorize(out[0].json, apiAgencyRecord());
+  assert.equal(r[0].json.response.status, 'ERR');
+  assert.equal(r[0].json.response.code, 'AUTH');
+  assert.equal(r[0].json.httpStatus, 401);
+  assert.equal(r[0].json.response.error, 'Invalid API key or signature.');
+});
+
+test('API key: tampering with the body after signing is refused', () => {
+  const { out } = routeApi({ method: 'me' });
+  const ctx = Object.assign({}, out[0].json, { rawBody: JSON.stringify({ method: 'booking' }) });
+  const r = authorize(ctx, apiAgencyRecord());
+  assert.equal(r[0].json.response.code, 'AUTH');
+});
+
+test('API key: a stale clock is refused and says so', () => {
+  const { out } = routeApi({ method: 'me' });
+  const stale = String(Math.floor(Date.now() / 1000) - 400);
+  const ctx = Object.assign({}, out[0].json, { timestamp: stale, signature: sign(stale, out[0].json.rawBody) });
+  const r = authorize(ctx, apiAgencyRecord());
+  assert.match(r[0].json.response.error, /server clock/);
+});
+
+test('API key: a signature can only be used once', () => {
+  const { out } = routeApi({ method: 'me', nonce: 'replay-test' });
+  const first = authorize(out[0].json, apiAgencyRecord());
+  assert.equal(first[0].json.response.status, 'OK');
+  const second = authorize(out[0].json, apiAgencyRecord());
+  assert.equal(second[0].json.response.status, 'ERR');
+  assert.match(second[0].json.response.error, /already received/);
+});
+
+test('API key: a disabled agency, a missing agent code or a cancelled key are all refused', () => {
+  for (const over of [{ api_enabled: 'false' }, { agent_code: '' }, { api_key_version: 0 }, { portal_enabled: 'false' }]) {
+    const { out } = routeApi({ method: 'me', n: JSON.stringify(over) });
+    const r = authorize(out[0].json, apiAgencyRecord(over));
+    assert.equal(r[0].json.response.status, 'ERR', JSON.stringify(over));
+    assert.equal(r[0].json.response.code, 'AUTH', JSON.stringify(over));
+  }
+});
+
+test('API key: a key naming one agency cannot act as another', () => {
+  const { out } = routeApi({ method: 'me', n: 'wrong-agency' });
+  const r = authorize(out[0].json, { record: { id: 'someone_else', properties: apiAgencyRecord().record.properties } });
+  assert.equal(r[0].json.response.code, 'AUTH');
+});
+
+test('API key: sign-in methods are refused', () => {
+  const { out } = routeApi({ method: 'login.request', email: 'a@b.co' });
+  const r = authorize(out[0].json, apiAgencyRecord());
+  assert.equal(r[0].json.response.status, 'ERR');
+  assert.match(r[0].json.response.error, /not used with an API key/);
+});
+
+test('API key: an unsigned call still gets the session answer, not the API answer', () => {
+  const r = run('route-request.js', [{ json: { headers: {}, body: { method: 'me' } } }], {});
+  assert.equal(r[0].json.response.code, 'AUTH');
+  assert.equal(r[0].json.response.error, 'Please sign in again.');
+});
+
+test('API key: reads route to RCM and the caller cannot inject an agentcode', () => {
+  const { out } = routeApi({ method: 'search', agentcode: 'SPOOF', displayfoo: 'x', pickup: 'AKL' });
+  const r = authorize(out[0].json, apiAgencyRecord());
+  assert.equal(r[0].json.route, 'rcm');
+  assert.equal(r[0].json.rcmBody.agentcode, undefined);
+  assert.equal(r[0].json.rcmBody.displayfoo, undefined);
+  assert.equal(r[0].json.agency.agentCode, 'GOSEE');
+});
+
+test('API key: agentbookings routes to the register with the API agency as context', () => {
+  const { out } = routeApi({ method: 'agentbookings' });
+  const r = authorize(out[0].json, apiAgencyRecord());
+  assert.equal(r[0].json.route, 'registry');
+  assert.equal(r[0].json.agency.id, API_AGENCY_ID);
+});
+
+/* The drift that made this worth fixing in one shared file. Before, the API path carried
+ * its own copy of the booking logic with no agentMode branch, so a partner booking would
+ * have reached RCM as a direct Waka Campa booking: no agency, no commission. That is the
+ * exact fault Max found on 19 Nov and that was only ever fixed on the portal side. */
+function runAgentMode(file, input, nodes) {
+  const cfg = Object.assign({}, config, { agentMode: 'agent', env: 'live' });
+  const hdr = read('n8n/src/header.js').replace('__CONFIG__', JSON.stringify(cfg)).replace('__AUTH__', read('engine/auth.js'));
+  const src = hdr + '\n' + read('n8n/src/route-agent-method.js') + '\n' + read('n8n/src/' + file);
+  const $input = { first: () => input[0], all: () => input };
+  const $ = (name) => ({ first: () => (nodes[name] || [])[0], all: () => nodes[name] || [] });
+  return new Function('$input', '$', '$getWorkflowStaticData', 'console', src)($input, $, () => staticData, { log: () => {} });
+}
+
+test('API key: a booking attaches the agency and the agent in RCM, same as the portal', () => {
+  const body = {
+    method: 'booking', bookingtype: 2,
+    customer: { lastname: 'Takagi', firstname: 'Fumiko', email: 'fumiko@example.com' },
+    agentname: 'Rina Watanabe', agentemail: 'rina@gosee.example', agentrefno: 'GS-99',
+    agentcode: 'SPOOF', remark: 'Late arrival'
+  };
+  const raw = JSON.stringify(body);
+  const ts = nowTs();
+  const ctx = { route: 'api_auth', agencyId: API_AGENCY_ID, timestamp: ts, signature: sign(ts, raw), rawBody: raw };
+  const r = runAgentMode('authorize-api-request.js', [{ json: apiAgencyRecord() }], { 'Route Request': [{ json: ctx }] });
+
+  assert.equal(r[0].json.route, 'rcm');
+  const b = r[0].json.rcmBody;
+  assert.equal(b.agentcode, 'GOSEE', 'RCM must hold the agency, not a remark');
+  assert.equal(b.agentname, 'Rina Watanabe');
+  assert.equal(b.agentemail, 'rina@gosee.example');
+  assert.equal(b.agentrefno, 'GS-99');
+  assert.equal(b.agentcollectedamount, undefined, 'left out unless the agency may override RCM');
+  assert.equal(b.remark, 'Late arrival', 'no agency label is stuffed into the notes in agent mode');
+});
+
+test('API key: the portal and the API produce the same RCM booking for the same agency', () => {
+  const customer = { lastname: 'Takagi', firstname: 'Fumiko', email: 'fumiko@example.com' };
+  const body = { method: 'booking', bookingtype: 2, customer, agentrefno: 'SAME-1' };
+  const raw = JSON.stringify(Object.assign({}, body, { agentname: 'Sam Lee', agentemail: 'sam@kiwitours.example' }));
+  const ts = nowTs();
+  const viaApi = runAgentMode('authorize-api-request.js', [{ json: apiAgencyRecord({ agent_code: 'KIWI1', name: 'Kiwi Tours' }) }],
+    { 'Route Request': [{ json: { route: 'api_auth', agencyId: API_AGENCY_ID, timestamp: ts, signature: sign(ts, raw), rawBody: raw } }] });
+
+  const sess = AUTH.signToken({ cid: 'ct_1', co: 'co_sess', em: 'sam@kiwitours.example', nm: 'Sam Lee' }, SECRET, 3600);
+  staticData.agencies = staticData.agencies || {};
+  staticData.agencies['co_sess'] = { id: 'co_sess', name: 'Kiwi Tours', agentCode: 'KIWI1', commissionPct: 12, canCancel: true };
+  const viaPortal = runAgentMode('route-request.js', [{ json: { headers: { authorization: 'Bearer ' + sess }, body } }], {});
+
+  for (const k of ['agentcode', 'agentname', 'agentemail', 'agentrefno', 'bookingtype']) {
+    assert.deepEqual(viaApi[0].json.rcmBody[k], viaPortal[0].json.rcmBody[k], 'field ' + k + ' must match');
+  }
 });
