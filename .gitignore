@@ -1,0 +1,6 @@
+# n8n workflow exports carry the token secret and the RCM credentials in plain text.
+# Keep them out of the repo. Backups belong outside the working tree.
+backup_*.json
+*.workflow.json
+n8n/agent-api.*.mjs
+node_modules/
