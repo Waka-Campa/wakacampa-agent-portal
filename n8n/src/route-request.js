@@ -66,12 +66,24 @@ if (method === 'login.verify') {
   return respond([{ token, user: { name: rec.user.name, email }, agency: { name: rec.agency.name, agentcode: rec.agency.agentCode } }]);
 }
 
-/* ---------- session ---------- */
+/* ---------- session ----------
+ * The token proves who is calling. What they are allowed to do comes from the agency's GHL
+ * record, kept here as a copy taken at sign-in. A copy older than the TTL is not trusted:
+ * the request goes to Refresh Agency Record and Resume Session, which re-read the record
+ * and route from that. Otherwise a permission taken away in GoHighLevel would keep working
+ * until the token expired, up to 12 hours later.
+ */
 const claims = AUTH.verifyToken(AUTH.bearer(req.headers || {}), CONFIG.tokenSecret);
 if (!claims) return respond(null, 'Please sign in again.', 'AUTH', 401);
-const agency = store.agencies[claims.co];
-if (!agency || agency.disabled) return respond(null, 'Your agency is not active on the portal. Please sign in again.', 'AUTH', 401);
 const user = { id: claims.cid, email: claims.em, name: claims.nm || '' };
+const agency = store.agencies[claims.co];
+const ttl = Number(CONFIG.agencyCacheTtlSeconds || 120);
+const fresh = !!agency && (nowS - Number(agency.refreshedAt || 0)) < ttl;
+
+/* Stale, or lost to a restart. Re-read the record before acting on it. A disabled agency is
+   re-read too, so switching one back on takes effect without the agent signing in again. */
+if (!fresh) return [{ json: { route: 'session_refresh', agencyId: claims.co, method, params, user } }];
+if (agency.disabled) return respond(null, 'Your agency is not active on the portal. Please sign in again.', 'AUTH', 401);
 
 
 /* Everything past identity is shared with the API key path. See route-agent-method.js. */

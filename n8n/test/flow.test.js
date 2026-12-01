@@ -16,7 +16,7 @@ const header = read('n8n/src/header.js').replace('__CONFIG__', JSON.stringify(co
 const AUTH = require('../../engine/auth');
 
 const staticData = {};
-const NEEDS_AGENT_ROUTER = ['route-request.js', 'authorize-api-request.js'];
+const NEEDS_AGENT_ROUTER = ['route-request.js', 'authorize-api-request.js', 'resume-session.js'];
 function run(file, input, nodes) {
   const src = header + '\n' + (NEEDS_AGENT_ROUTER.includes(file) ? read('n8n/src/route-agent-method.js') + '\n' : '') + read('n8n/src/' + file);
   const $input = { first: () => input[0], all: () => input };
@@ -369,10 +369,131 @@ test('API key: the portal and the API produce the same RCM booking for the same 
 
   const sess = AUTH.signToken({ cid: 'ct_1', co: 'co_sess', em: 'sam@kiwitours.example', nm: 'Sam Lee' }, SECRET, 3600);
   staticData.agencies = staticData.agencies || {};
-  staticData.agencies['co_sess'] = { id: 'co_sess', name: 'Kiwi Tours', agentCode: 'KIWI1', commissionPct: 12, canCancel: true };
+  staticData.agencies['co_sess'] = { id: 'co_sess', name: 'Kiwi Tours', agentCode: 'KIWI1', commissionPct: 12, canCancel: true, refreshedAt: Math.floor(Date.now() / 1000) };
   const viaPortal = runAgentMode('route-request.js', [{ json: { headers: { authorization: 'Bearer ' + sess }, body } }], {});
 
   for (const k of ['agentcode', 'agentname', 'agentemail', 'agentrefno', 'bookingtype']) {
     assert.deepEqual(viaApi[0].json.rcmBody[k], viaPortal[0].json.rcmBody[k], 'field ' + k + ' must match');
   }
+});
+
+/* ---------------------------------------------------------------------------
+ * Mid-session permission changes.
+ *
+ * A signed-in agent's permissions used to come from a copy taken at sign-in and never
+ * re-read, so anything taken away in GoHighLevel kept working for up to 12 hours. These
+ * cover the refresh that closes that window.
+ * ------------------------------------------------------------------------- */
+
+const SESS_CO = 'co_ttl';
+const sessToken = () => AUTH.signToken({ cid: 'ct_9', co: SESS_CO, em: 'sam@kiwitours.example', nm: 'Sam Lee' }, SECRET, 3600);
+const sessAuth = () => ({ authorization: 'Bearer ' + sessToken() });
+const seedCopy = (over, ageSeconds) => {
+  staticData.agencies = staticData.agencies || {};
+  staticData.agencies[SESS_CO] = Object.assign({
+    id: SESS_CO, name: 'Kiwi Tours', agentCode: 'KIWI1', commissionPct: 15, canCancel: true, allowCollected: false,
+    refreshedAt: Math.floor(Date.now() / 1000) - (ageSeconds || 0)
+  }, over || {});
+};
+const sessRecord = (over) => ({ record: { id: SESS_CO, properties: Object.assign({
+  name: 'Kiwi Tours', agent_code: 'KIWI1', commission_pct: 15, can_cancel: 'yes', portal_enabled: 'yes'
+}, over || {}) } });
+
+test('a fresh copy of the agency is used as is, with no extra read', () => {
+  seedCopy({}, 5);
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2', pickuplocationid: 1 } } }], {});
+  assert.equal(r[0].json.route, 'rcm', 'goes straight to RCM');
+  assert.equal(r[0].json.agency.agentCode, 'KIWI1');
+});
+
+test('a copy older than the TTL is re-read before anything runs', () => {
+  seedCopy({}, 600);
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2', pickuplocationid: 1 } } }], {});
+  assert.equal(r[0].json.route, 'session_refresh');
+  assert.equal(r[0].json.agencyId, SESS_CO);
+  assert.equal(r[0].json.method, 'step2', 'the call is carried, not dropped');
+  assert.deepEqual(r[0].json.params, { pickuplocationid: 1 });
+  assert.equal(r[0].json.user.id, 'ct_9', 'the verified identity comes from the token');
+
+  const resumed = run('resume-session.js', [{ json: sessRecord() }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.route, 'rcm', 'the original call carries on after the refresh');
+  assert.equal(resumed[0].json.rcmBody.method, 'step2');
+  assert.equal(staticData.agencies[SESS_CO].agentCode, 'KIWI1');
+});
+
+test('cancel taken away in GoHighLevel stops working on the next refresh', () => {
+  seedCopy({ canCancel: true }, 600);
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'cancelbooking', reservationref: 'REF123', reasonid: 2 } } }], {});
+  assert.equal(r[0].json.route, 'session_refresh');
+
+  const resumed = run('resume-session.js', [{ json: sessRecord({ can_cancel: 'no' }) }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.route, 'registry', 'cancel is decided in the register, as before');
+  assert.equal(resumed[0].json.agency.canCancel, false, 'the record wins over the copy');
+  assert.equal(staticData.agencies[SESS_CO].canCancel, false, 'and the copy is corrected');
+
+  const booking = { id: 'rec_9', properties: { booking_json: JSON.stringify({
+    source: 'agent_portal', agencyId: SESS_CO, reservationRef: 'REF123', reservationNo: 5123,
+    status: 'confirmed', createdDate: '2026-11-01', pickupDate: '2026-12-01'
+  }) } };
+  const out = run('use-registry.js', [{ json: { records: [booking] } }], { 'Resume Session': [resumed[0]] });
+  assert.equal(out[0].json.response.status, 'ERR');
+  assert.match(out[0].json.response.error, /not set up to cancel/);
+});
+
+test('switching the portal off signs the agent out mid-session', () => {
+  seedCopy({}, 600);
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2' } } }], {});
+  const resumed = run('resume-session.js', [{ json: sessRecord({ portal_enabled: 'no' }) }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.httpStatus, 401);
+  assert.equal(resumed[0].json.response.code, 'AUTH');
+  assert.equal(staticData.agencies[SESS_CO].disabled, true);
+
+  /* While that copy is fresh the agent is turned away without a read. */
+  const again = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2' } } }], {});
+  assert.equal(again[0].json.httpStatus, 401);
+});
+
+test('switching the portal back on works without the agent signing in again', () => {
+  seedCopy({ disabled: true }, 600);
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2' } } }], {});
+  assert.equal(r[0].json.route, 'session_refresh', 'a disabled copy is re-read once it is stale');
+  const resumed = run('resume-session.js', [{ json: sessRecord() }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.route, 'rcm');
+  assert.equal(staticData.agencies[SESS_CO].disabled, undefined);
+});
+
+test('an agency with no agent code is treated as not set up', () => {
+  seedCopy({}, 600);
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2' } } }], {});
+  const resumed = run('resume-session.js', [{ json: sessRecord({ agent_code: '' }) }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.httpStatus, 401);
+});
+
+test('if GoHighLevel does not answer, the copy carries the request and stays stale', () => {
+  seedCopy({}, 600);
+  const before = staticData.agencies[SESS_CO].refreshedAt;
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2' } } }], {});
+  const resumed = run('resume-session.js', [{ json: {} }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.route, 'rcm', 'a blip does not sign anyone out');
+  assert.equal(staticData.agencies[SESS_CO].refreshedAt, before, 'the age is untouched so the next call retries');
+});
+
+test('no copy and no record means signed out', () => {
+  staticData.agencies = staticData.agencies || {};
+  delete staticData.agencies[SESS_CO];
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body: { method: 'step2' } } }], {});
+  assert.equal(r[0].json.route, 'session_refresh', 'a session lost to a restart is rebuilt from the record');
+  const resumed = run('resume-session.js', [{ json: {} }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.httpStatus, 401);
+});
+
+test('a refreshed session rebuilt after a restart can still book', () => {
+  delete staticData.agencies[SESS_CO];
+  const body = { method: 'booking', bookingtype: 2, customer: { lastname: 'Test', firstname: 'Ana', email: 'ana@wakacampa.com' } };
+  const r = run('route-request.js', [{ json: { headers: sessAuth(), body } }], {});
+  assert.equal(r[0].json.route, 'session_refresh');
+  const resumed = run('resume-session.js', [{ json: sessRecord() }], { 'Route Request': [r[0]] });
+  assert.equal(resumed[0].json.post, 'booking');
+  assert.equal(resumed[0].json.agency.agentCode, 'KIWI1');
+  assert.equal(resumed[0].json.user.email, 'sam@kiwitours.example');
 });

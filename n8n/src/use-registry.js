@@ -4,6 +4,9 @@
    and in that case Route Request only holds the unverified envelope. */
 let ctx = null;
 try { const a = $('Authorize API Request').first(); if (a && a.json && a.json.agency) ctx = a.json; } catch (e) { ctx = null; }
+/* A session whose agency copy had gone stale was routed through Resume Session, which
+   re-read the record. That node holds the current permissions, not Route Request. */
+if (!ctx) { try { const s = $('Resume Session').first(); if (s && s.json && s.json.agency) ctx = s.json; } catch (e) { ctx = null; } }
 if (!ctx) ctx = $('Route Request').first().json;
 const agency = ctx.agency;
 const params = ctx.params || {};

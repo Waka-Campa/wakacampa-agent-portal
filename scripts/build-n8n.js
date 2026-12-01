@@ -44,6 +44,13 @@ const config = {
   loginMaxAttempts: 5,
   agentTag: 'agent_user',
   /*
+   * How long a signed-in agent's copy of their agency record is trusted before it is
+   * re-read. This is the delay between changing a permission in GoHighLevel and that
+   * change reaching an agent who is already signed in. Lower is safer and costs one
+   * extra GHL read per agency per window.
+   */
+  agencyCacheTtlSeconds: Number(process.env.AGENT_CACHE_TTL || 120),
+  /*
    * How the booking is attached to the agency inside RCM.
    *
    *   'agent'  - send agentcode and the agent's details on the booking. RCM holds the
@@ -74,7 +81,7 @@ const strip = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$
 const liteHeader = header.replace(/const AUTH = \(function[\s\S]*?return module\.exports; \}\)\(\);\n/, '');
 const NEEDS_AUTH = ['route-request.js', 'issue-login-code.js', 'prepare-rcm-call.js', 'prepare-collected-payment.js', 'authorize-api-request.js'];
 /* Both authenticated paths share one copy of the agent routing so they cannot drift apart. */
-const NEEDS_AGENT_ROUTER = ['route-request.js', 'authorize-api-request.js'];
+const NEEDS_AGENT_ROUTER = ['route-request.js', 'authorize-api-request.js', 'resume-session.js'];
 const code = (file) => strip((NEEDS_AUTH.includes(file) ? header : liteHeader) + '\n' + (NEEDS_AGENT_ROUTER.includes(file) ? read('n8n/src/route-agent-method.js') + '\n' : '') + read('n8n/src/' + file));
 
 const J = (v) => JSON.stringify(v);
@@ -104,7 +111,36 @@ const whichPath = switchCase({
     { renameOutput: true, outputKey: 'login', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'login_request', operator: { type: 'string', operation: 'equals' } }] } },
     { renameOutput: true, outputKey: 'rcm', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'rcm', operator: { type: 'string', operation: 'equals' } }] } },
     { renameOutput: true, outputKey: 'registry', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'registry', operator: { type: 'string', operation: 'equals' } }] } },
-    { renameOutput: true, outputKey: 'api', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'api_auth', operator: { type: 'string', operation: 'equals' } }] } }
+    { renameOutput: true, outputKey: 'api', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'api_auth', operator: { type: 'string', operation: 'equals' } }] } },
+    { renameOutput: true, outputKey: 'session', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'session_refresh', operator: { type: 'string', operation: 'equals' } }] } }
+  ] }, options: {} } }
+});
+
+/* ---------- session refresh (a signed-in agent whose permissions copy has gone stale) ---------- */
+const refreshAgencyRecord = node({
+  type: 'n8n-nodes-base.httpRequest', version: 4.4,
+  config: { name: 'Refresh Agency Record', position: [672, 1120], alwaysOutputData: true, onError: 'continueRegularOutput', retryOnFail: true,
+    credentials: ghlCred,
+    parameters: { method: 'GET',
+      url: expr('${GHL}/objects/business/records/{{ $json.agencyId || "none" }}'),
+      authentication: 'genericCredentialType', genericAuthType: 'httpHeaderAuth',
+      sendHeaders: true, headerParameters: { parameters: [{ name: 'Version', value: '2021-07-28' }] },
+      options: { timeout: 20000 } } },
+  output: [{ record: { id: 'b1', properties: { name: 'Agency', agent_code: 'AG', portal_enabled: 'yes' } } }]
+});
+
+const resumeSession = node({
+  type: 'n8n-nodes-base.code', version: 2,
+  config: { name: 'Resume Session', position: [896, 1120], parameters: { mode: 'runOnceForAllItems', jsCode: ${J(code('resume-session.js'))} } },
+  output: [{ route: 'rcm', post: 'plain', method: 'step1', rcmBody: { method: 'step1' }, agency: { id: 'a', name: 'Agency', agentCode: 'AG' }, user: { id: 'c', email: 'a@b.c', name: 'A' } }]
+});
+
+const sessionPath = switchCase({
+  version: 3.4,
+  config: { name: 'Session Path', position: [1120, 1120], parameters: { mode: 'rules', rules: { values: [
+    { renameOutput: true, outputKey: 'respond', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'respond', operator: { type: 'string', operation: 'equals' } }] } },
+    { renameOutput: true, outputKey: 'rcm', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'rcm', operator: { type: 'string', operation: 'equals' } }] } },
+    { renameOutput: true, outputKey: 'registry', conditions: { options: { caseSensitive: true, leftValue: '', typeValidation: 'loose' }, combinator: 'and', conditions: [{ leftValue: expr('{{ $json.route }}'), rightValue: 'registry', operator: { type: 'string', operation: 'equals' } }] } }
   ] }, options: {} } }
 });
 
@@ -394,6 +430,10 @@ export default workflow(${J(E.name)}, ${J(E.name)})
       .onTrue(prepareRcmCall)
       .onFalse(sendResponse))))
     .onCase(4, getApiAgency.to(authorizeApiRequest.to(apiPath
+      .onCase(0, sendResponse)
+      .onCase(1, prepareRcmCall)
+      .onCase(2, loadAgentBookings))))
+    .onCase(5, refreshAgencyRecord.to(resumeSession.to(sessionPath
       .onCase(0, sendResponse)
       .onCase(1, prepareRcmCall)
       .onCase(2, loadAgentBookings)))));
